@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DocMind AI</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header><a class="logo" href="/">DocMind AI</a>
+    {% if session.get('user_id') %}<a href="/logout">Log out</a>{% endif %}
+  </header>
+  <main>
+    {% for msg in get_flashed_messages() %}<p class="flash">{{ msg }}</p>{% endfor %}
+    {% block content %}{% endblock %}
+  </main>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

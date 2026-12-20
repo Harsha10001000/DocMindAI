@@ -1,0 +1,32 @@
+{% extends "base.html" %}{% block content %}
+<h1>Hi {{ name }}</h1>
+
+<section class="card">
+  <h2>1. Upload a document</h2>
+  <form method="post" action="/upload" enctype="multipart/form-data">
+    <input type="file" name="document" accept=".txt,.md,.pdf" required>
+    <button>Upload</button>
+  </form>
+  {% if docs %}
+  <ul class="docs">
+    {% for d in docs %}
+    <li><span>{{ d.title }} <small>({{ d.chunk_count }} sections)</small></span>
+      <form method="post" action="/documents/{{ d.id }}/delete">
+        <button class="danger" title="Delete">Delete</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}<p>No documents yet. Upload a .txt, .md or .pdf file.</p>{% endif %}
+</section>
+
+<section class="card">
+  <h2>2. Ask your documents</h2>
+  <p><small>{% if ai %}AI answers: ON{% else %}AI answers: OFF — smart search mode. Set GEMINI_API_KEY or GROQ_API_KEY in Termux to turn AI on.{% endif %}</small></p>
+  <form id="ask-form">
+    <input id="question" placeholder="e.g. What is the refund policy?" required>
+    <button>Ask</button>
+  </form>
+  <div id="answer"></div>
+</section>
+{% endblock %}

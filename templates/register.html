@@ -1,0 +1,13 @@
+{% extends "base.html" %}{% block content %}
+<section class="card">
+  <h1>Create your account</h1>
+  <p>Free plan. Your documents stay in your own SQLite database.</p>
+  <form method="post">
+    <label>Name <input name="name" required></label>
+    <label>Email <input type="email" name="email" required></label>
+    <label>Password <input type="password" name="password" required minlength="6"></label>
+    <button>Create account</button>
+  </form>
+  <p>Already registered? <a href="/login">Log in</a></p>
+</section>
+{% endblock %}
