@@ -1,6 +1,8 @@
 """DocMind AI - Android-first SaaS-style document assistant.
 
 Runs on a phone with Termux (server) + Acode (editor) + SQLite (database).
+Version 3 adds semantic (embedding) search with hybrid ranking and a
+FastAPI REST service (api.py) sharing the same SQLite database.
 Version 2.1 adds a private key file so Termux restarts no longer turn AI off.
 Version 2 adds real AI answers (RAG): smart search finds the best
 passages in SQLite, then an LLM (Gemini or Groq, free tiers) writes a
@@ -12,6 +14,7 @@ offline and free. Keys come from environment variables, never code:
 """
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -57,16 +60,25 @@ DB_PATH = os.environ.get(
     "DOCMIND_DB",
     os.path.join(os.path.expanduser("~"), ".docmind", "docmind.db"),
 )
+VERSION = "v3"
 ALLOWED = {"txt", "md", "pdf"}
 STOP = set("the a an and or of to in is are was were for on with as at by it this that be from".split())
 
 
+def get_conn():
+    """Plain SQLite connection (used by Flask, FastAPI, and tests)."""
+    parent = os.path.dirname(DB_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
 def db():
     if "db" not in g:
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        g.db = get_conn()
     return g.db
 
 
@@ -102,11 +114,18 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
             position INTEGER NOT NULL,
-            text TEXT NOT NULL
+            text TEXT NOT NULL,
+            embedding TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(document_id);
         """
     )
+    # Safe v3 migration for databases created by v1/v2: add the
+    # embedding column only if it is missing. Existing rows keep
+    # embedding=NULL and are backfilled opportunistically on search.
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(chunks)")]
+    if "embedding" not in columns:
+        conn.execute("ALTER TABLE chunks ADD COLUMN embedding TEXT")
     conn.commit()
     conn.close()
 
@@ -150,25 +169,177 @@ def tokens(text):
     return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in STOP and len(t) > 2]
 
 
-def search(user_id, question, limit=3):
-    """Score chunks by keyword overlap. Later: replace/augment with embeddings."""
+def gemini_key():
+    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+
+def semantic_enabled():
+    """Semantic search needs a Gemini key (embeddings are Gemini-only)."""
+    return bool(gemini_key())
+
+
+def embed_text(text, task_type="RETRIEVAL_DOCUMENT"):
+    """Return a Gemini embedding (list of floats) or None on any failure.
+
+    Never raises: no key, network error, or a bad response all mean
+    "fall back to keyword search", exactly like ai_answer().
+    """
+    key = gemini_key()
+    if not key or not text.strip():
+        return None
+    model = os.environ.get("EMBEDDING_MODEL", "gemini-embedding-001")
+    try:
+        data = post_json(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:embedContent",
+            {"content": {"parts": [{"text": text[:8000]}]},
+             "taskType": task_type},
+            {"x-goog-api-key": key})
+        values = data["embedding"]["values"]
+        vector = [float(v) for v in values]
+        return vector or None
+    except Exception:
+        return None
+
+
+def cosine_similarity(a, b):
+    """Cosine similarity of two vectors; 0.0 for empty/mismatched input."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if not norm_a or not norm_b:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def keyword_score(question_tokens, text):
+    counts = Counter(tokens(text))
+    return sum(min(counts[word], 3) for word in question_tokens)
+
+
+def parse_embedding(raw):
+    if not raw:
+        return None
+    try:
+        vector = [float(v) for v in json.loads(raw)]
+        return vector or None
+    except (ValueError, TypeError):
+        return None
+
+
+def backfill_embeddings(conn, user_id, limit=20):
+    """Embed up to `limit` old chunks that have no embedding yet.
+
+    Bounded and best-effort: stops at the first failure and never
+    raises, so searching can never crash because of backfill.
+    Returns how many chunks were embedded.
+    """
+    if not semantic_enabled():
+        return 0
+    done = 0
+    try:
+        rows = conn.execute(
+            """SELECT c.id, c.text FROM chunks c
+               JOIN documents d ON d.id = c.document_id
+               WHERE d.user_id = ? AND c.embedding IS NULL LIMIT ?""",
+            (user_id, limit)).fetchall()
+        for row in rows:
+            vector = embed_text(row["text"])
+            if vector is None:
+                break
+            conn.execute("UPDATE chunks SET embedding=? WHERE id=?",
+                         (json.dumps(vector), row["id"]))
+            done += 1
+        if done:
+            conn.commit()
+    except Exception:
+        pass
+    return done
+
+
+def search_conn(conn, user_id, question, limit=3):
+    """Hybrid search: semantic cosine similarity + keyword score.
+
+    With a Gemini key, the question is embedded and each chunk is
+    scored 0.7 * cosine + 0.3 * normalized keyword score, so meaning
+    matches even when the exact words differ. Without a key, or if
+    embedding fails, or for chunks with no embedding yet, it falls
+    back to the original keyword ranking. Never raises on AI errors.
+    """
     q = Counter(tokens(question))
-    if not q:
-        return []
-    rows = db().execute(
-        """SELECT c.text, d.title FROM chunks c
+    rows = conn.execute(
+        """SELECT c.id, c.text, c.embedding, d.title FROM chunks c
            JOIN documents d ON d.id = c.document_id
            WHERE d.user_id = ?""",
         (user_id,),
     ).fetchall()
+    if not rows:
+        return []
+
+    question_vector = None
+    if semantic_enabled():
+        backfill_embeddings(conn, user_id)
+        # Re-read so freshly backfilled embeddings are used this time.
+        rows = conn.execute(
+            """SELECT c.id, c.text, c.embedding, d.title FROM chunks c
+               JOIN documents d ON d.id = c.document_id
+               WHERE d.user_id = ?""",
+            (user_id,),
+        ).fetchall()
+        question_vector = embed_text(question, task_type="RETRIEVAL_QUERY")
+
+    max_keyword = max(1, 3 * len(q))
     scored = []
     for row in rows:
-        counts = Counter(tokens(row["text"]))
-        score = sum(min(counts[word], 3) for word in q)
-        if score:
-            scored.append((score, row["title"], row["text"]))
-    scored.sort(reverse=True)
-    return [{"source": t, "text": x, "score": s} for s, t, x in scored[:limit]]
+        kw = keyword_score(q, row["text"]) if q else 0
+        vector = parse_embedding(row["embedding"])
+        cosine = (cosine_similarity(question_vector, vector)
+                  if question_vector and vector else 0.0)
+        if question_vector and vector:
+            score = 0.7 * cosine + 0.3 * (kw / max_keyword)
+            # Keep meaning-matches, drop semantic noise.
+            if cosine < 0.25 and not kw:
+                continue
+        else:
+            score = float(kw)  # original keyword-only ranking
+            if not kw:
+                continue
+        scored.append((score, row["title"], row["text"]))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [{"source": t, "text": x, "score": round(s, 4)}
+            for s, t, x in scored[:limit]]
+
+
+def search(user_id, question, limit=3):
+    return search_conn(db(), user_id, question, limit=limit)
+
+
+def store_document(conn, user_id, filename, text):
+    """Insert a document + chunks, embedding chunks when a key exists.
+
+    Shared by the Flask upload route and the FastAPI service.
+    Embedding failures store NULL and are backfilled later; they
+    never block the upload. Returns (document_id, chunk_count).
+    """
+    cur = conn.execute(
+        "INSERT INTO documents(user_id,title,filename,char_count) VALUES(?,?,?,?)",
+        (user_id, filename.rsplit(".", 1)[0], filename, len(text)),
+    )
+    doc_id = cur.lastrowid
+    chunks = chunk_text(text)
+    rows = []
+    for i, chunk in enumerate(chunks):
+        vector = embed_text(chunk) if semantic_enabled() else None
+        rows.append((doc_id, i, chunk,
+                     json.dumps(vector) if vector else None))
+    conn.executemany(
+        "INSERT INTO chunks(document_id,position,text,embedding) VALUES(?,?,?,?)",
+        rows,
+    )
+    conn.commit()
+    return doc_id, len(chunks)
 
 
 def post_json(url, payload, headers):
@@ -280,7 +451,8 @@ def dashboard():
         (session["user_id"],),
     ).fetchall()
     return render_template("dashboard.html", docs=docs,
-                           name=session.get("name", ""), ai=ai_enabled())
+                           name=session.get("name", ""), ai=ai_enabled(),
+                           semantic=semantic_enabled(), version=VERSION)
 
 
 @app.route("/upload", methods=["POST"])
@@ -302,16 +474,7 @@ def upload():
     if len(text.strip()) < 20:
         flash("I could not read enough text from that file.")
         return redirect(url_for("dashboard"))
-    cur = db().execute(
-        "INSERT INTO documents(user_id,title,filename,char_count) VALUES(?,?,?,?)",
-        (session["user_id"], filename.rsplit(".", 1)[0], filename, len(text)),
-    )
-    doc_id = cur.lastrowid
-    db().executemany(
-        "INSERT INTO chunks(document_id,position,text) VALUES(?,?,?)",
-        [(doc_id, i, c) for i, c in enumerate(chunk_text(text))],
-    )
-    db().commit()
+    store_document(db(), session["user_id"], filename, text)
     flash(f"Uploaded {filename}. Now ask it a question below.")
     return redirect(url_for("dashboard"))
 

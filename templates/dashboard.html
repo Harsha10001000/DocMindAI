@@ -1,5 +1,6 @@
 {% extends "base.html" %}{% block content %}
 <h1>Hi {{ name }}</h1>
+<p><small>DocMind AI {{ version }} · Semantic search: {% if semantic %}ON{% else %}OFF{% endif %}</small></p>
 
 <section class="card">
   <h2>1. Upload a document</h2>

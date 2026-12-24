@@ -20,6 +20,16 @@ also runs on any computer with Python.
 - **Ask your documents (RAG)** — smart search retrieves the best-matching
   passages, then an AI model (Google Gemini or Groq) answers using only
   those passages and cites its sources
+- **Semantic search (v3)** — each chunk is turned into an embedding
+  (a list of numbers that captures its *meaning*) with the Gemini
+  embeddings API and stored in SQLite. Questions are embedded too, and
+  chunks are ranked by a hybrid score: cosine similarity (meaning)
+  plus keyword overlap (exact words). So "How do I get my money back?"
+  finds the refund policy even if the document never says "money back"
+- **FastAPI REST API (v3)** — `api.py` exposes the same users,
+  documents, search, and AI answers as REST endpoints with
+  bearer-token auth and automatic OpenAPI docs at `/docs`, sharing the
+  one SQLite database with the Flask web UI
 - **Honest answers** — if the answer is not in your documents, the app
   says so instead of making something up
 - **Offline fallback** — with no API key set, the app still works in
@@ -36,14 +46,28 @@ also runs on any computer with Python.
 ## How it works
 
 ```
-Upload document ──► extract text ──► split into chunks ──► save in SQLite
-                                                                  │
-Ask a question ──► search chunks for best matches ────────────────┘
+Upload document ──► extract text ──► split into chunks ──► embed each chunk
+                                                                  │  (Gemini)
+                                                                  ▼
+Ask a question ──► embed question ──► hybrid ranking in SQLite ───┘
+                   (cosine similarity + keyword score)
                           │
                           ▼
               AI model answers from those
               passages only, with citations
 ```
+
+Plain-English version: an **embedding** turns a piece of text into a
+list of numbers that represents its meaning. Texts with similar
+meaning get similar numbers, so the app can compare a question with
+every chunk using **cosine similarity** (a score from 0 = unrelated
+to 1 = same meaning) and pick the closest ones. DocMind AI combines
+that meaning score with the original keyword score — **hybrid
+search** — because exact words still matter for names, numbers, and
+codes. If there is no Gemini key, or the embedding call fails, or a
+chunk was uploaded before v3 and has no embedding yet, search quietly
+falls back to keyword ranking, and old chunks are embedded
+automatically in small batches the next times you search.
 
 This pattern is called **RAG (Retrieval-Augmented Generation)** — the
 standard way production AI assistants answer questions about private
@@ -54,9 +78,10 @@ documents without hallucinating.
 | Layer    | Technology                                  |
 |----------|---------------------------------------------|
 | Frontend | HTML, CSS, JavaScript (mobile-first)        |
-| Backend  | Python, Flask                               |
+| Backend  | Python, Flask (web UI) + FastAPI (REST API) |
 | Database | SQLite (built into Python, one file)        |
 | AI       | Google Gemini API or Groq API (free tiers)  |
+| Search   | Gemini embeddings + cosine similarity, hybrid with keyword score, stored in SQLite |
 | PDF      | pypdf                                       |
 | Editor   | Acode (Android)                             |
 | Server   | Termux (Android) or any Python environment  |
@@ -141,6 +166,77 @@ python app.py
 Then open http://127.0.0.1:5000 in your browser.
 (On Windows PowerShell, use `$env:GEMINI_API_KEY="your-key-here"`.)
 
+## REST API (FastAPI, v3)
+
+The Flask app above is the web UI. `api.py` is a separate FastAPI
+service over the **same** database — same accounts, same documents,
+same hybrid semantic search. It is optional: the phone UI keeps
+working with only `requirements.txt` installed.
+
+### Run the API (Termux or computer)
+
+```bash
+pip install -r requirements.txt -r requirements-api.txt
+uvicorn api:app --host 127.0.0.1 --port 8000
+```
+
+Then open **http://127.0.0.1:8000/docs** — FastAPI generates
+interactive OpenAPI documentation there, where you can try every
+endpoint from the browser. Stop it with Ctrl+C. (To run the web UI
+and the API at the same time in Termux, use two Termux sessions.)
+
+> Termux note: FastAPI depends on pydantic, which has a compiled
+> Rust core (`pydantic-core`). Recent Termux Python usually gets a
+> ready-made wheel, but if `pip install` tries to compile from source
+> and fails, the Flask UI is unaffected — run the API on a computer
+> or the Steam Deck instead, and keep using the UI on the phone.
+
+### Endpoints
+
+| Method | Path                | What it does                                  |
+|--------|---------------------|-----------------------------------------------|
+| GET    | `/health`           | Status, version, AI/semantic-search on or off |
+| POST   | `/auth/login`       | Email + password → bearer token               |
+| GET    | `/documents`        | List your documents                           |
+| POST   | `/documents`        | Upload a `.txt` / `.md` / `.pdf` file         |
+| DELETE | `/documents/{id}`   | Delete one of your documents                  |
+| POST   | `/search`           | Hybrid semantic search, returns ranked chunks |
+| POST   | `/ask`              | Question → AI answer + sources + mode         |
+
+### curl examples
+
+Log in first (use the same email/password as the web UI). The token
+in the reply replaces the placeholder below — never share a real
+token in chat, screenshots, or GitHub:
+
+```bash
+curl -X POST http://127.0.0.1:8000/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email": "you@example.com", "password": "YOUR-PASSWORD-HERE"}'
+
+curl http://127.0.0.1:8000/documents \
+  -H "Authorization: Bearer PASTE-YOUR-TOKEN-HERE"
+
+curl -X POST http://127.0.0.1:8000/documents \
+  -H "Authorization: Bearer PASTE-YOUR-TOKEN-HERE" \
+  -F "file=@policy.txt"
+
+curl -X POST http://127.0.0.1:8000/search \
+  -H "Authorization: Bearer PASTE-YOUR-TOKEN-HERE" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "How do I get my money back?", "limit": 3}'
+
+curl -X POST http://127.0.0.1:8000/ask \
+  -H "Authorization: Bearer PASTE-YOUR-TOKEN-HERE" \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What is the refund policy?"}'
+```
+
+Tokens are signed with HMAC-SHA256 using `SECRET_KEY` and expire
+after 7 days. Set a strong `SECRET_KEY` in `~/.docmind/.env` before
+exposing the API beyond your own device, and only serve it publicly
+behind HTTPS.
+
 ## Configuration
 
 | Environment variable | Purpose                                   | Default            |
@@ -148,6 +244,7 @@ Then open http://127.0.0.1:5000 in your browser.
 | `GEMINI_API_KEY`     | Google Gemini API key                     | —                  |
 | `GROQ_API_KEY`       | Groq API key (takes priority if both set) | —                  |
 | `GEMINI_MODEL`       | Gemini model name                         | `gemini-3.8-flash` |
+| `EMBEDDING_MODEL`    | Gemini embedding model (semantic search)  | `gemini-embedding-001` |
 | `GROQ_MODEL`         | Groq model name                           | `openai/gpt-oss-20b` |
 | `DOCMIND_DB`         | Path to the SQLite database file          | `~/.docmind/docmind.db` |
 | `SECRET_KEY`         | Flask session secret (change in production) | dev default      |
@@ -159,9 +256,11 @@ line), which `start.sh` does for you automatically.
 
 ```
 DocMindAI/
-├── app.py               # Flask app: auth, upload, search, AI answers
+├── app.py               # Flask app: auth, upload, hybrid search, AI answers
+├── api.py               # FastAPI REST service (same DB, /docs included)
 ├── start.sh             # One-command start (saves key privately)
-├── requirements.txt     # Python dependencies
+├── requirements.txt     # Web UI dependencies (Flask, pypdf)
+├── requirements-api.txt # Extra API dependencies (FastAPI, uvicorn)
 ├── templates/           # HTML pages (login, register, dashboard)
 ├── static/              # CSS and JavaScript
 └── tests/               # pytest test suite
@@ -182,9 +281,16 @@ pip install pytest
 python -m pytest -q
 ```
 
+(The FastAPI endpoint tests also need `fastapi`, `httpx`, and
+`python-multipart` installed; all network calls are mocked, so no
+real API key is needed.)
+
 ## Security notes
 
 - Passwords are hashed with Werkzeug; they cannot be read back, only reset
+- API bearer tokens are HMAC-SHA256-signed with `SECRET_KEY` and
+  expire after 7 days; treat a token like a password and never share
+  it in chat, screenshots, or GitHub
 - API keys are loaded from environment variables or `~/.docmind/.env`,
   never hard-coded — and `.env` / `*.db` are in `.gitignore`
 - **Never commit your API key to GitHub, and never share it in chat or
@@ -208,7 +314,8 @@ python -m pytest -q
 
 ## Roadmap
 
-- [ ] Embeddings / vector search instead of keyword search
+- [x] Embeddings / vector search (v3: Gemini embeddings, hybrid ranking)
+- [x] FastAPI REST API with OpenAPI docs (v3)
 - [ ] Document summaries and chat history
 - [ ] Workspaces with roles (admin/member) and per-plan usage limits
 - [ ] Stripe payments for the Pro plan
